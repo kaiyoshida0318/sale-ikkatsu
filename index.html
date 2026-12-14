@@ -1304,6 +1304,36 @@
       cursor: text;
     }
     .make-thumb-table .mt-normal-url-none { color: #b3b8bd; }
+    /* v0.52.370: 通常サムネの手動変更 (「変更」→URL入力→保存 / 「元に戻す」) */
+    .nt-actions { display: flex; align-items: center; justify-content: center; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
+    .nt-btn {
+      padding: 1px 8px; font-size: 10.5px; font-weight: 600; line-height: 1.5; font-family: inherit;
+      background: #f5f6fa; color: #4b5563; border: 1px solid #c9ced6; border-radius: 5px; cursor: pointer; white-space: nowrap;
+    }
+    .nt-btn:hover { background: #e2e5ea; }
+    .nt-btn.nt-save-btn { background: #2b6cb0; color: #fff; border-color: #2b6cb0; }
+    .nt-btn.nt-save-btn:hover { background: #245a93; }
+    .nt-changed-tag {
+      display: inline-block; padding: 0 6px; font-size: 10px; font-weight: 700; line-height: 1.6;
+      color: #9a5b00; background: #fff4e0; border: 1px solid #f0c27a; border-radius: 999px; white-space: nowrap;
+    }
+    .nt-edit-input {
+      display: block; width: 100%; min-width: 140px; box-sizing: border-box; margin-top: 2px;
+      padding: 3px 6px; font-size: 11px; font-family: inherit; border: 1px solid #2b6cb0; border-radius: 5px;
+    }
+    .nt-edit-hint { display: block; margin-top: 2px; font-size: 10px; color: #8a97a3; white-space: normal; }
+    .nt-edit-err { display: block; margin-top: 2px; font-size: 10px; color: #c53030; white-space: normal; }
+    .nt-actions[hidden], .nt-edit-err[hidden] { display: none; }
+    /* ㉑サムネイル戻し: 列見出しが「画像URL」なのでラベルは出さず、従来の .tc-url-text と同じ見た目 */
+    .tc-table td.tc-url .mt-normal-url { text-align: left; font-size: 12px; }
+    .tc-table td.tc-url .mt-normal-url-label { display: none; }
+    .tc-table td.tc-url .mt-normal-url-box {
+      display: inline-block; max-width: 150px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      vertical-align: bottom; color: #555; user-select: all; cursor: text;
+    }
+    .tc-table td.tc-url .mt-normal-url-none { color: #aaa; }
+    .tc-table td.tc-url .nt-actions { justify-content: flex-start; }
+    .tc-table td.tc-url .nt-edit-input { min-width: 260px; }
     .thumb-hist-badges { white-space: nowrap; }
     /* 割引率バッジ */
     .thumb-rate-badge {
@@ -4515,7 +4545,7 @@
         <span class="py-status-dot"></span>
         <span class="py-status-text">準備中...</span>
       </span>
-      <span class="version">v0.52.368</span>
+      <span class="version">v0.52.370</span>
       <div class="font-size-control" role="group" aria-label="文字サイズ変更">
         <button type="button" id="fs-down" title="小さく">A−</button>
         <span class="pct" id="fs-pct">100%</span>
@@ -8932,7 +8962,7 @@
         return `<tr>
           <td class="thumb-hist-mgr">${escapeHtml(mgr)}</td>
           <td class="thumb-hist-code">${escapeHtml(resolveCode(mgr))}</td>
-          <td class="thumb-hist-img">${imageCellHtml(row.imageUrl || '')}${row.imageUrl ? `<div class="mt-normal-url"><span class="mt-normal-url-label">画像URL</span><span class="mt-normal-url-box" title="${escapeHtml(String(row.imageUrl).trim())}">${escapeHtml(String(row.imageUrl).trim())}</span></div>` : `<div class="mt-normal-url"><span class="mt-normal-url-none">画像URLなし</span></div>`}</td>
+          <td class="thumb-hist-img">${imageCellHtml(row.imageUrl || '')}${normalThumbUrlBlockHtml(mgr, row.imageUrl || '', ym, isNormalThumbChanged(rowsArr, mgr))}</td>
           ${rateCells}
         </tr>`;
       }).join('');
@@ -9426,9 +9456,8 @@
         const thumbCell = url
           ? `<img src="${escapeHtml(url)}" class="product-image-thumb" alt="通常サムネ" loading="lazy" />`
           : `<span class="img-placeholder">画像なし</span>`;
-        const urlCell = url
-          ? `<span class="tc-url-text">${escapeHtml(url)}</span>`
-          : `<span class="tc-url-none">—</span>`;
+        // v0.52.370: 画像URLの下に「変更」ボタン (通常サムネの手動変更)
+        const urlCell = normalThumbUrlBlockHtml(mgr, url, ym, isNormalThumbChanged(rowsArr, mgr));
         const checked = !!backMap[mgr];
         const trCls = checked ? ' class="is-thumb-changed"' : '';
         return `<tr${trCls} data-mgr="${escapeHtml(mgr)}">
@@ -10333,6 +10362,129 @@
     // - imageUrl があれば <img> (CORSなし・遅延読み込み・エラー時はプレースホルダーに置換)
     // - なければ「未取得」プレースホルダー
     // ※ 各表 (product-table / dt-table / sr-table / ad-table) で共通使用
+    // v0.52.370: 通常サムネ(= ①取り込み時のRMS商品画像 rows[].imageUrl)の手動変更。
+    //   RMSで通常サムネを差し替えたのにツールの表示が古いまま、を直せるようにする。
+    //   保存先: 指定セール期間 (ym) の rows のうち該当 mgr の全行の imageUrl を書き換え、
+    //           元の値を imageUrlOrig に退避 (「元に戻す」で復元。元と同じURLにしたら退避も消す)。
+    //   ①でRMSデータを取り込み直すと rows が作り直されるので変更は消える (=最新のRMSの画像になる)。
+    //   画面: ⑩セール用サムネイル作成 / ㉑サムネイル戻し / セール用サムネイルタブ の「画像URL」欄に「変更」ボタン。
+    //   ※ renderWorkflow の innerHTML ではないので、ここは通常の HTML で問題ない。
+    function normalThumbUrlBlockHtml(mgr, url, ym, changed) {
+      const u = url ? String(url).trim() : '';
+      const box = u
+        ? `<span class="mt-normal-url-label">画像URL</span><span class="mt-normal-url-box" title="${escapeHtml(u)}">${escapeHtml(u)}</span>`
+        : `<span class="mt-normal-url-none">画像URLなし</span>`;
+      const tag = changed ? `<span class="nt-changed-tag" title="①で取り込んだ画像から手動で変更しています">変更済</span>` : '';
+      const revert = changed ? `<button type="button" class="nt-btn nt-revert-btn" title="①で取り込んだときの通常サムネに戻す">元に戻す</button>` : '';
+      return `<div class="mt-normal-url" data-nt-mgr="${escapeHtml(mgr)}" data-nt-ym="${escapeHtml(ym || '')}">${box}
+        <div class="nt-actions"><button type="button" class="nt-btn nt-edit-btn" title="通常サムネの画像URLを変更">変更</button>${tag}${revert}</div>
+      </div>`;
+    }
+    // 指定 ym の rows で mgr の通常サムネが手動変更されているか
+    function isNormalThumbChanged(rowsArr, mgr) {
+      if (!Array.isArray(rowsArr)) return false;
+      return rowsArr.some(r => r && r.mgr === mgr && Object.prototype.hasOwnProperty.call(r, 'imageUrlOrig'));
+    }
+    // newUrl === null で「元に戻す」。戻り値: true=保存成功
+    function setNormalThumbUrl(mgr, newUrl, ym) {
+      if (!mgr || !ym) return false;
+      const archive = loadArchive();
+      const data = archive[ym];
+      if (!data || !Array.isArray(data.rows)) return false;
+      let touched = false;
+      for (const r of data.rows) {
+        if (!r || r.mgr !== mgr) continue;
+        const has = Object.prototype.hasOwnProperty.call(r, 'imageUrlOrig');
+        if (newUrl === null) {
+          if (has) { r.imageUrl = r.imageUrlOrig; delete r.imageUrlOrig; touched = true; }
+        } else {
+          if (!has) r.imageUrlOrig = r.imageUrl || '';
+          r.imageUrl = newUrl;
+          if (r.imageUrl === r.imageUrlOrig) delete r.imageUrlOrig;
+          touched = true;
+        }
+      }
+      if (!touched) return false;
+      return saveArchive(archive) !== false;
+    }
+    window._setNormalThumbUrl = setNormalThumbUrl;
+    // 入力値 → 画像URL。絶対URL か RMSの画像パス(/xxx/yyy.jpg) を受け付ける。不正なら null
+    function normalizeNormalThumbInput(v) {
+      const s = String(v || '').trim().replace(/^["']|["']$/g, '');
+      if (!s) return null;
+      if (/^https?:\/\/\S+$/i.test(s)) return s;
+      if (/^\/?[^\s]+\.(jpe?g|png|gif|webp)$/i.test(s)) return resolveRakutenImageUrl(s);
+      return null;
+    }
+    // 変更後の再描画 (今開いている画面だけ)
+    function rerenderNormalThumbViews() {
+      const v = document.body.getAttribute('data-view');
+      try {
+        if (v === 'make-thumb' && typeof window._renderThumbHistory === 'function') window._renderThumbHistory();
+        else if (v === 'top-image-back' && typeof renderTopImageBackTable === 'function') renderTopImageBackTable();
+        else if (v === 'sale-thumb' && typeof window._renderSaleThumbTable === 'function') window._renderSaleThumbTable();
+      } catch (e) { console.warn('通常サムネ再描画失敗:', e); }
+    }
+    // クリックは document 委譲で一度だけ登録 (表は再描画で作り直されるため)
+    (function bindNormalThumbEditor() {
+      function openEditor(block) {
+        if (block.querySelector('.nt-edit-input')) return;
+        const cur = (block.querySelector('.mt-normal-url-box') || {}).textContent || '';
+        const actions = block.querySelector('.nt-actions');
+        const wrap = document.createElement('div');
+        wrap.className = 'nt-editor';
+        wrap.innerHTML = `<input type="text" class="nt-edit-input" placeholder="https://image.rakuten.co.jp/… または /フォルダ/画像.jpg">
+          <span class="nt-edit-hint">新しい通常サムネの画像URL（またはRMSの画像パス）を貼り付けて保存</span>
+          <span class="nt-edit-err" hidden></span>
+          <div class="nt-actions"><button type="button" class="nt-btn nt-save-btn">保存</button><button type="button" class="nt-btn nt-cancel-btn">キャンセル</button></div>`;
+        const inp = wrap.querySelector('.nt-edit-input');
+        inp.value = cur.trim();
+        if (actions) actions.hidden = true;
+        block.appendChild(wrap);
+        inp.focus();
+        inp.select();
+        inp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); save(block); }
+          else if (e.key === 'Escape') { e.preventDefault(); closeEditor(block); }
+        });
+      }
+      function closeEditor(block) {
+        const ed = block.querySelector('.nt-editor');
+        if (ed) ed.remove();
+        const actions = block.querySelector(':scope > .nt-actions');
+        if (actions) actions.hidden = false;
+      }
+      function save(block) {
+        const inp = block.querySelector('.nt-edit-input');
+        const err = block.querySelector('.nt-edit-err');
+        const url = normalizeNormalThumbInput(inp ? inp.value : '');
+        if (!url) {
+          if (err) { err.textContent = '画像URL（https://…）か、RMSの画像パス（/フォルダ/画像.jpg）を入れてください'; err.hidden = false; }
+          return;
+        }
+        const mgr = block.getAttribute('data-nt-mgr');
+        const ym = block.getAttribute('data-nt-ym');
+        if (!setNormalThumbUrl(mgr, url, ym)) {
+          if (err) { err.textContent = '保存できませんでした（セール期間のデータが見つからないか、保存容量の不足）'; err.hidden = false; }
+          return;
+        }
+        rerenderNormalThumbViews();
+      }
+      document.addEventListener('click', (e) => {
+        if (!e.target.closest) return;
+        const block = e.target.closest('.mt-normal-url[data-nt-mgr]');
+        if (!block) return;
+        if (e.target.closest('.nt-edit-btn')) { e.preventDefault(); openEditor(block); return; }
+        if (e.target.closest('.nt-cancel-btn')) { e.preventDefault(); closeEditor(block); return; }
+        if (e.target.closest('.nt-save-btn')) { e.preventDefault(); save(block); return; }
+        if (e.target.closest('.nt-revert-btn')) {
+          e.preventDefault();
+          if (setNormalThumbUrl(block.getAttribute('data-nt-mgr'), null, block.getAttribute('data-nt-ym'))) rerenderNormalThumbViews();
+          return;
+        }
+      });
+    })();
+
     function imageCellHtml(imageUrl) {
       if (imageUrl && typeof imageUrl === 'string') {
         const safe = escapeHtml(imageUrl);
@@ -10490,10 +10642,14 @@
           if (!itemCode) itemCode = r.itemCode || '';
           // 後勝ち(新しい月のデータで上書き)、ただし画像URLは空でないものを優先
           const prev = map.get(mgr) || {};
+          // v0.52.370: 通常サムネを採用した月(imageYm)と手動変更の有無も持つ (「変更」の保存先)
+          const useThis = !!r.imageUrl || !prev.imageYm;
           map.set(mgr, {
             mgr,
             itemCode: itemCode || prev.itemCode || '',
             imageUrl: r.imageUrl || prev.imageUrl || '',
+            imageYm: useThis ? ym : prev.imageYm,
+            imageChanged: useThis ? Object.prototype.hasOwnProperty.call(r, 'imageUrlOrig') : !!prev.imageChanged,
           });
         }
       }
@@ -10600,7 +10756,7 @@
         return `<tr>
           <td class="st-col-mgr">${escapeHtml(p.mgr)}</td>
           <td class="st-col-code">${escapeHtml(p.itemCode || '')}</td>
-          <td class="st-col-normal">${imageCellHtml(p.imageUrl)}${p.imageUrl ? `<div class="mt-normal-url"><span class="mt-normal-url-label">画像URL</span><span class="mt-normal-url-box" title="${escapeHtml(String(p.imageUrl).trim())}">${escapeHtml(String(p.imageUrl).trim())}</span></div>` : `<div class="mt-normal-url"><span class="mt-normal-url-none">画像URLなし</span></div>`}</td>
+          <td class="st-col-normal">${imageCellHtml(p.imageUrl)}${normalThumbUrlBlockHtml(p.mgr, p.imageUrl || '', p.imageYm || '', !!p.imageChanged)}</td>
           ${cells}
         </tr>`;
       }).join('');
@@ -12919,8 +13075,10 @@
         function offCalc(rate) {
           const offPriceRaw = price * rate;
           const offPrice = Math.floor(offPriceRaw / 10) * 10;
-          if (cost === null) return { offPrice, profit: null, rate: null };
-          const profitRaw = offPrice - cost - G - offPrice*0.01*L - offPrice*0.01*M - offPrice*0.01*N - O;
+          // v0.52.369: 原価なしモードは原価未入力を0円として計算 (入れた原価・送料がその都度反映される)
+          const costCalc = (cost === null && noCost) ? 0 : cost;
+          if (costCalc === null) return { offPrice, profit: null, rate: null };
+          const profitRaw = offPrice - costCalc - G - offPrice*0.01*L - offPrice*0.01*M - offPrice*0.01*N - O;
           const profit = Math.floor(profitRaw);
           const r = offPrice > 0 ? Math.floor((profit/offPrice)*100) : null;
           return { offPrice, profit, rate: r };
@@ -15505,7 +15663,7 @@
         <div class="mgr-tabs-area">
           <div class="decide-toolbar">
             ${noCost
-              ? `<span class="nocost-badge" title="作業手順で「原価特定-NE-…」をスキップしているため、NEのデータを使わずに進めています。原価は表の「原価(手入力)」欄に入れると利益・利益率を計算します。">NEなし・原価手入力</span>
+              ? `<span class="nocost-badge" title="作業手順で「原価特定-NE-…」をスキップしているため、NEのデータを使わずに進めています。利益・利益率は入っている原価・送料で計算します(未入力は0円扱い)。原価・送料を入れるとその値で計算し直します。">NEなし・原価手入力</span>
                  <span class="decide-stats">${result.stats.output_rows}件 (除外: ${result.stats.excluded_no_price} / 原価入力済み: ${result.stats.cost_found} / 原価未入力: ${result.stats.cost_not_found})</span>`
               : `<span class="decide-stats">${result.stats.output_rows}件 (除外: ${result.stats.excluded_no_price} / 原価未取得: ${result.stats.cost_not_found})</span>`}
             <button type="button" class="wf-top-toggle" title="作業工程のボタン群・見出し・説明文を隠して表を広く表示">${document.body.classList.contains('wf-top-hidden') ? '▸ 上部を表示' : '▾ 上部を隠す'}</button>
