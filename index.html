@@ -4545,7 +4545,7 @@
         <span class="py-status-dot"></span>
         <span class="py-status-text">準備中...</span>
       </span>
-      <span class="version">v0.52.370</span>
+      <span class="version">v0.52.371</span>
       <div class="font-size-control" role="group" aria-label="文字サイズ変更">
         <button type="button" id="fs-down" title="小さく">A−</button>
         <span class="pct" id="fs-pct">100%</span>
@@ -6396,7 +6396,18 @@
     //   _archiveBlobCache: null=未初期化(localStorage方式) / object=IndexedDB方式。
     //   キーは `${shop}|${saleName}|${ym}|${blobKey}` = base64文字列。
     let _archiveBlobCache = null;
-    const _ARCHIVE_BLOB_KEYS = ['rmsCsvB64', 'setItemCsvB64', 'setComponentCsvB64', 'nonSetCsvB64'];
+    const _ARCHIVE_BLOB_KEYS = ['rmsCsvB64', 'setItemCsvB64', 'setComponentCsvB64', 'nonSetCsvB64', 'rows', 'uploadedFiles', 'normalThumbOrig'];
+    // v0.52.371: localStorage(他ツールと共有の約5MB)を空けるため、参加商品データ(rows)と
+    //   取り込みファイルの控え(uploadedFiles: 中身のBase64を含む)も IndexedDB へ退避する。
+    //   この2つは「キーが無い = 削除」として扱う(CSV系は従来どおり「不在でも消さない」)。
+    //   ※起動後の保存は必ず _loadArchiveV2 で補完済みのデータを元にするので、不在は本当の削除を意味する。
+    //   ※オブジェクト値は補完時・退避時に複製し、呼び出し側の書き換えがキャッシュに漏れないようにする。
+    const _ARCHIVE_BLOB_KEYS_DEL_ON_ABSENT = ['rows', 'uploadedFiles', 'normalThumbOrig']; // normalThumbOrig = 通常サムネ手動変更の元URL (v0.52.371)
+    function _cloneBlobVal(v) {
+      if (v === null || typeof v !== 'object') return v;
+      try { return (typeof structuredClone === 'function') ? structuredClone(v) : JSON.parse(JSON.stringify(v)); }
+      catch (e) { return JSON.parse(JSON.stringify(v)); }
+    }
     const SALE_CURRENT_SHOP_KEY = 'sale-ikkatsu-current-shop';
     const SHOPS = ['ゆかい屋', 'KAIRY'];
     const SALE_NAMES = ['super-sale', 'marathon'];
@@ -6480,7 +6491,7 @@
             const data = byYm[ym]; if (!data || typeof data !== 'object') continue;
             for (const bk of _ARCHIVE_BLOB_KEYS) {
               const ck = shop + '|' + sn + '|' + ym + '|' + bk;
-              if (ck in _archiveBlobCache) data[bk] = _archiveBlobCache[ck];
+              if (ck in _archiveBlobCache) data[bk] = _cloneBlobVal(_archiveBlobCache[ck]);
             }
           }
         }
@@ -6489,6 +6500,7 @@
     // blob実体をキャッシュへ退避し、localStorage保存用に blob を除いた複製を返す(絶対に「不在=削除」はしない)
     function _stripArchiveBlobs(v2) {
       const out = {};
+      const seenPaths = new Set(); // v0.52.371: 存在する shop|sn|ym (孤立キャッシュの掃除用)
       for (const shop in v2) {
         const byName = v2[shop];
         if (!byName || typeof byName !== 'object') { out[shop] = byName; continue; }
@@ -6500,21 +6512,36 @@
           for (const ym in byYm) {
             const data = byYm[ym];
             if (!data || typeof data !== 'object') { out[shop][sn][ym] = data; continue; }
+            const path = shop + '|' + sn + '|' + ym;
+            seenPaths.add(path);
             const copy = {};
             for (const k in data) {
               if (_ARCHIVE_BLOB_KEYS.indexOf(k) >= 0) {
                 const val = data[k];
                 if (val !== undefined && val !== null && val !== '') {
-                  _archiveBlobCache[shop + '|' + sn + '|' + ym + '|' + k] = val; // 退避(追加/更新のみ)
+                  _archiveBlobCache[path + '|' + k] = _cloneBlobVal(val); // 退避(追加/更新)
+                } else if (_ARCHIVE_BLOB_KEYS_DEL_ON_ABSENT.indexOf(k) >= 0) {
+                  delete _archiveBlobCache[path + '|' + k];
                 }
                 // localStorage用複製には含めない
               } else {
                 copy[k] = data[k];
               }
             }
+            // v0.52.371: rows / uploadedFiles はキーが無ければ削除扱い
+            for (const k of _ARCHIVE_BLOB_KEYS_DEL_ON_ABSENT) {
+              if (!(k in data)) delete _archiveBlobCache[path + '|' + k];
+            }
             out[shop][sn][ym] = copy;
           }
         }
+      }
+      // v0.52.371: 消えたセール期間の rows / uploadedFiles をキャッシュからも掃除 (同じ期間を作り直した時の復活防止)
+      for (const ck of Object.keys(_archiveBlobCache)) {
+        const parts = ck.split('|');
+        const bk = parts[parts.length - 1];
+        if (_ARCHIVE_BLOB_KEYS_DEL_ON_ABSENT.indexOf(bk) < 0) continue;
+        if (!seenPaths.has(parts.slice(0, -1).join('|'))) delete _archiveBlobCache[ck];
       }
       return out;
     }
@@ -6584,6 +6611,10 @@
         // localStorage から blob を除いて保存し直し、容量を解放
         if (v2) {
           try {
+            // v0.52.371: localStorage の生データには退避済みの rows 等が無い。
+            //   そのまま退避処理に通すと「キー無し=削除」で消えてしまうので、先にキャッシュで補完する
+            //   (キャッシュは直前に localStorage 側の値で更新済みなので、新しい方が残る)。
+            _hydrateArchiveBlobs(v2);
             const stripped = _stripArchiveBlobs(v2);
             localStorage.setItem(SALE_ARCHIVE_KEY_V2, JSON.stringify(stripped));
           } catch (e) { console.warn('archive-v2 strip保存失敗:', e); }
@@ -6596,6 +6627,9 @@
           if (view === 'sku-record' && typeof renderSkuRecordTable === 'function') renderSkuRecordTable();
           if (view === 'sku-restore' && typeof renderSkuRestoreTable === 'function') renderSkuRestoreTable();
           if (typeof renderStoragePanel === 'function') renderStoragePanel();
+          // v0.52.371: rows も IDB から補完されるようになったので、作業手順と今開いている画面を描き直す
+          if (typeof renderWorkflow === 'function') renderWorkflow();
+          if (view && view !== 'products' && typeof showView === 'function') showView(view);
         } catch (e) {}
       } catch (e) { console.warn('initArchiveBlobStore失敗:', e); }
     }
@@ -8962,7 +8996,7 @@
         return `<tr>
           <td class="thumb-hist-mgr">${escapeHtml(mgr)}</td>
           <td class="thumb-hist-code">${escapeHtml(resolveCode(mgr))}</td>
-          <td class="thumb-hist-img">${imageCellHtml(row.imageUrl || '')}${normalThumbUrlBlockHtml(mgr, row.imageUrl || '', ym, isNormalThumbChanged(rowsArr, mgr))}</td>
+          <td class="thumb-hist-img">${imageCellHtml(row.imageUrl || '')}${normalThumbUrlBlockHtml(mgr, row.imageUrl || '', ym, isNormalThumbChanged(data, mgr))}</td>
           ${rateCells}
         </tr>`;
       }).join('');
@@ -9457,7 +9491,7 @@
           ? `<img src="${escapeHtml(url)}" class="product-image-thumb" alt="通常サムネ" loading="lazy" />`
           : `<span class="img-placeholder">画像なし</span>`;
         // v0.52.370: 画像URLの下に「変更」ボタン (通常サムネの手動変更)
-        const urlCell = normalThumbUrlBlockHtml(mgr, url, ym, isNormalThumbChanged(rowsArr, mgr));
+        const urlCell = normalThumbUrlBlockHtml(mgr, url, ym, isNormalThumbChanged(data, mgr));
         const checked = !!backMap[mgr];
         const trCls = checked ? ' class="is-thumb-changed"' : '';
         return `<tr${trCls} data-mgr="${escapeHtml(mgr)}">
@@ -10365,7 +10399,9 @@
     // v0.52.370: 通常サムネ(= ①取り込み時のRMS商品画像 rows[].imageUrl)の手動変更。
     //   RMSで通常サムネを差し替えたのにツールの表示が古いまま、を直せるようにする。
     //   保存先: 指定セール期間 (ym) の rows のうち該当 mgr の全行の imageUrl を書き換え、
-    //           元の値を imageUrlOrig に退避 (「元に戻す」で復元。元と同じURLにしたら退避も消す)。
+    //           元の値は商品ごとに1つだけ archive[ym].normalThumbOrig[mgr] に退避 (v0.52.371〜。
+    //           v0.52.370 は各行に imageUrlOrig を持たせていたが、SKUが多いと容量を食うため変更)。
+    //           「元に戻す」で復元。元と同じURLにしたら退避も消す。
     //   ①でRMSデータを取り込み直すと rows が作り直されるので変更は消える (=最新のRMSの画像になる)。
     //   画面: ⑩セール用サムネイル作成 / ㉑サムネイル戻し / セール用サムネイルタブ の「画像URL」欄に「変更」ボタン。
     //   ※ renderWorkflow の innerHTML ではないので、ここは通常の HTML で問題ない。
@@ -10380,41 +10416,44 @@
         <div class="nt-actions"><button type="button" class="nt-btn nt-edit-btn" title="通常サムネの画像URLを変更">変更</button>${tag}${revert}</div>
       </div>`;
     }
-    // 指定 ym の rows で mgr の通常サムネが手動変更されているか
-    function isNormalThumbChanged(rowsArr, mgr) {
-      if (!Array.isArray(rowsArr)) return false;
-      return rowsArr.some(r => r && r.mgr === mgr && Object.prototype.hasOwnProperty.call(r, 'imageUrlOrig'));
+    // 指定セール期間のデータで mgr の通常サムネが手動変更されているか
+    function isNormalThumbChanged(data, mgr) {
+      const m = data && data.normalThumbOrig;
+      return !!(m && typeof m === 'object' && Object.prototype.hasOwnProperty.call(m, mgr));
     }
-    // newUrl === null で「元に戻す」。戻り値: true=保存成功
+    // newUrl === null で「元に戻す」。戻り値: 'ok' / 'nodata'(対象行なし) / 'quota'(保存失敗)
     function setNormalThumbUrl(mgr, newUrl, ym) {
-      if (!mgr || !ym) return false;
+      if (!mgr || !ym) return 'nodata';
       const archive = loadArchive();
       const data = archive[ym];
-      if (!data || !Array.isArray(data.rows)) return false;
-      let touched = false;
-      for (const r of data.rows) {
-        if (!r || r.mgr !== mgr) continue;
-        const has = Object.prototype.hasOwnProperty.call(r, 'imageUrlOrig');
-        if (newUrl === null) {
-          if (has) { r.imageUrl = r.imageUrlOrig; delete r.imageUrlOrig; touched = true; }
-        } else {
-          if (!has) r.imageUrlOrig = r.imageUrl || '';
-          r.imageUrl = newUrl;
-          if (r.imageUrl === r.imageUrlOrig) delete r.imageUrlOrig;
-          touched = true;
-        }
-      }
-      if (!touched) return false;
-      return saveArchive(archive) !== false;
+      if (!data || !Array.isArray(data.rows)) return 'nodata';
+      const targets = data.rows.filter(r => r && r.mgr === mgr);
+      if (targets.length === 0) return 'nodata';
+      if (!data.normalThumbOrig || typeof data.normalThumbOrig !== 'object') data.normalThumbOrig = {};
+      const origMap = data.normalThumbOrig;
+      const has = Object.prototype.hasOwnProperty.call(origMap, mgr);
+      // v0.52.370 形式 (各行の imageUrlOrig) が残っていれば商品ごとの控えに寄せる
+      const legacy = targets.find(r => Object.prototype.hasOwnProperty.call(r, 'imageUrlOrig'));
+      const orig = has ? origMap[mgr] : (legacy ? (legacy.imageUrlOrig || '') : (targets[0].imageUrl || ''));
+      targets.forEach(r => { delete r.imageUrlOrig; });
+      const next = (newUrl === null) ? orig : newUrl;
+      targets.forEach(r => { r.imageUrl = next; });
+      if (newUrl === null || next === orig) delete origMap[mgr]; else origMap[mgr] = orig;
+      if (Object.keys(origMap).length === 0) delete data.normalThumbOrig;
+      return (saveArchive(archive) !== false) ? 'ok' : 'quota';
     }
     window._setNormalThumbUrl = setNormalThumbUrl;
-    // 入力値 → 画像URL。絶対URL か RMSの画像パス(/xxx/yyy.jpg) を受け付ける。不正なら null
+    // 入力値 → { url } or { err }。絶対URL(http/https) か RMSの画像パス(/xxx/yyy.jpg) を受け付ける。
+    //   v0.52.371: パソコン内のファイル (file:///… や C:\…) は受け付けない (RMSに戻す時に使えないため)
     function normalizeNormalThumbInput(v) {
       const s = String(v || '').trim().replace(/^["']|["']$/g, '');
-      if (!s) return null;
-      if (/^https?:\/\/\S+$/i.test(s)) return s;
-      if (/^\/?[^\s]+\.(jpe?g|png|gif|webp)$/i.test(s)) return resolveRakutenImageUrl(s);
-      return null;
+      if (!s) return { err: '画像URLを入れてください' };
+      if (/^file:/i.test(s) || /^[a-z]:[\\/]/i.test(s) || s.indexOf('\\') >= 0) {
+        return { err: 'パソコン内のファイルは使えません。RMS（R-Cabinet）にアップした画像のURLを入れてください' };
+      }
+      if (/^https?:\/\/\S+$/i.test(s)) return { url: s };
+      if (/^\/?[A-Za-z0-9_\-.\/]+\.(jpe?g|png|gif|webp)$/i.test(s)) return { url: resolveRakutenImageUrl(s) };
+      return { err: '画像URL（https://…）か、RMSの画像パス（/フォルダ/画像.jpg）を入れてください' };
     }
     // 変更後の再描画 (今開いている画面だけ)
     function rerenderNormalThumbViews() {
@@ -10457,15 +10496,21 @@
       function save(block) {
         const inp = block.querySelector('.nt-edit-input');
         const err = block.querySelector('.nt-edit-err');
-        const url = normalizeNormalThumbInput(inp ? inp.value : '');
-        if (!url) {
-          if (err) { err.textContent = '画像URL（https://…）か、RMSの画像パス（/フォルダ/画像.jpg）を入れてください'; err.hidden = false; }
+        const r = normalizeNormalThumbInput(inp ? inp.value : '');
+        if (r.err) {
+          if (err) { err.textContent = r.err; err.hidden = false; }
           return;
         }
         const mgr = block.getAttribute('data-nt-mgr');
         const ym = block.getAttribute('data-nt-ym');
-        if (!setNormalThumbUrl(mgr, url, ym)) {
-          if (err) { err.textContent = '保存できませんでした（セール期間のデータが見つからないか、保存容量の不足）'; err.hidden = false; }
+        const res = setNormalThumbUrl(mgr, r.url, ym);
+        if (res !== 'ok') {
+          if (err) {
+            err.textContent = (res === 'quota')
+              ? '保存容量が足りず保存できませんでした。①参加商品追加の「⚙ ストレージ容量の管理」で空きを確認してください'
+              : '保存できませんでした（この商品のデータがセール期間内に見つかりません）';
+            err.hidden = false;
+          }
           return;
         }
         rerenderNormalThumbViews();
@@ -10479,7 +10524,7 @@
         if (e.target.closest('.nt-save-btn')) { e.preventDefault(); save(block); return; }
         if (e.target.closest('.nt-revert-btn')) {
           e.preventDefault();
-          if (setNormalThumbUrl(block.getAttribute('data-nt-mgr'), null, block.getAttribute('data-nt-ym'))) rerenderNormalThumbViews();
+          if (setNormalThumbUrl(block.getAttribute('data-nt-mgr'), null, block.getAttribute('data-nt-ym')) === 'ok') rerenderNormalThumbViews();
           return;
         }
       });
@@ -10649,7 +10694,7 @@
             itemCode: itemCode || prev.itemCode || '',
             imageUrl: r.imageUrl || prev.imageUrl || '',
             imageYm: useThis ? ym : prev.imageYm,
-            imageChanged: useThis ? Object.prototype.hasOwnProperty.call(r, 'imageUrlOrig') : !!prev.imageChanged,
+            imageChanged: useThis ? isNormalThumbChanged(data, mgr) : !!prev.imageChanged,
           });
         }
       }
